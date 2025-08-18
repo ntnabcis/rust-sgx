@@ -10,28 +10,55 @@ use thiserror::Error as ThisError;
 use std::io::{self, Error as IoError, ErrorKind as IoErrorKind, Read, Result as IoResult, Write};
 use std::result::Result as StdResult;
 
+/// Errors that can occur when working with SGXS streams.
+///
+/// SGXS is the Fortanix SGX enclave file format that contains
+/// measurement records for building and measuring enclaves.
 #[derive(ThisError, Debug)]
 pub enum Error {
+    /// The SGXS stream doesn't follow canonical ordering rules
     #[error("The stream is not canonical.")]
     StreamNotCanonical,
+    /// Encountered an unknown measurement record type
     #[error("An invalid measurement tag {:016x} was encountered.", _0)]
     InvalidMeasTag(u64),
+    /// Page offset must be aligned to 4KB boundaries
     #[error("The given offset is not a multiple of the page size.")]
     InvalidPageOffset,
+    /// Expected a sized stream but got an unsized one
     #[error("An unsized stream was encountered but a sized stream was expected.")]
     StreamUnsized,
 }
 
 pub type Result<T> = StdResult<T, anyhow::Error>;
 
+/// Measurement record types in an SGXS stream.
+///
+/// Each record corresponds to an SGX instruction that either:
+/// - Creates the enclave (ECREATE)
+/// - Adds pages (EADD)
+/// - Extends measurements (EEXTEND)
+///
+/// These records are processed sequentially to build the enclave
+/// and compute its measurement (MRENCLAVE).
+///
+/// # SGXS Format
+/// 
+/// SGXS files contain a sequence of these measurement records that
+/// describe how to construct an enclave. The loader processes these
+/// records to build the enclave memory layout and compute its hash.
 // Doesn't work because large array: #[derive(Clone,Debug,Default)]
 pub enum Meas {
+    /// ECREATE - Initialize enclave with size and attributes
     ECreate(MeasECreate),
+    /// EADD - Add a page to the enclave
     EAdd(MeasEAdd),
+    /// EEXTEND - Extend measurement with 256 bytes of data
     EExtend {
         header: MeasEExtend,
         data: [u8; 256],
     },
+    /// EEXTEND header without data (data follows separately)
     BareEExtend(MeasEExtend),
     /// The start of an SGXS file with an unknown enclave size which can be
     /// filled in later. The `size` member is an offset of where to write the
@@ -39,14 +66,18 @@ pub enum Meas {
     /// the `size` member itself of course.
     Unsized(MeasECreate),
     /// A 256-byte chunk of memory that should be loaded but not measured.
+    /// Used for sections like heap/stack that shouldn't affect MRENCLAVE.
     Unmeasured {
         header: MeasEExtend,
         data: [u8; 256],
     },
+    /// Unmeasured header without data
     BareUnmeasured(MeasEExtend),
 }
 
+/// Magic number for unsized ECREATE records: "UNSIZED\0" in little-endian
 pub const MEAS_UNSIZED: u64 = 0x0044455a49534e55;
+/// Magic number for unmeasured data records: "UNMEASRD" in little-endian
 pub const MEAS_UNMEASRD: u64 = 0x44525341454d4e55;
 
 impl ::std::fmt::Debug for Meas {
@@ -99,35 +130,59 @@ impl ::std::fmt::Debug for Meas {
     }
 }
 
+/// Read exactly enough bytes to fill the buffer, or nothing at all.
+///
+/// # Returns
+/// 
+/// - `Ok(true)` if buffer was completely filled
+/// - `Ok(false)` if no bytes were read (EOF)
+/// - `Err` if partial read occurred or other IO error
+///
+/// # Rationale
+/// 
+/// SGXS records have fixed sizes, so we need to read complete records
+/// or detect EOF cleanly. Partial reads indicate corrupted streams.
 fn read_fill<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> IoResult<bool> {
     let mut read_any = false;
     while !buf.is_empty() {
         match reader.read(buf) {
-            Ok(0) => break,
+            Ok(0) => break,  // EOF
             Ok(n) => {
                 read_any = true;
                 let tmp = buf;
                 buf = &mut tmp[n..];
             }
-            Err(ref e) if e.kind() == IoErrorKind::Interrupted => {}
+            Err(ref e) if e.kind() == IoErrorKind::Interrupted => {}  // Retry
             Err(e) => return Err(e),
         }
     }
     if read_any {
         if !buf.is_empty() {
+            // Partial read - corrupted stream
             Err(IoError::new(
                 IoErrorKind::UnexpectedEof,
                 "failed to fill whole buffer",
             ))
         } else {
-            Ok(true)
+            Ok(true)  // Successfully filled entire buffer
         }
     } else {
-        Ok(false)
+        Ok(false)  // Clean EOF
     }
 }
 
+/// Trait for reading SGXS measurement records from a stream.
+///
+/// Implementors can parse SGXS format and return measurement
+/// records one at a time for processing.
 pub trait SgxsRead {
+    /// Read the next measurement record from the stream.
+    ///
+    /// # Returns
+    /// 
+    /// - `Ok(Some(meas))` if a record was successfully read
+    /// - `Ok(None)` if end of stream reached
+    /// - `Err` if the stream is corrupted or invalid
     fn read_meas(&mut self) -> Result<Option<Meas>>;
 }
 

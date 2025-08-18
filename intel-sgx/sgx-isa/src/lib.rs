@@ -5,9 +5,28 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 //! Constants and structures related to the Intel SGX ISA extension.
 //!
+//! This crate provides low-level definitions for Intel Software Guard Extensions (SGX)
+//! instruction set architecture elements. It serves as the foundation for higher-level
+//! SGX operations in the Fortanix Rust SGX platform.
+//!
+//! # Overview
+//! 
+//! The types and constants defined here correspond directly to the SGX hardware
+//! specification, including:
+//! - Enclave measurement and identity structures (MRENCLAVE, MRSIGNER)
+//! - Report and quote structures for attestation
+//! - Security attributes and flags
+//! - Error codes and status values
+//!
 //! These are taken directly from the [Intel Software Developer's Manual][isdm],
 //! volume 3, chapters 37–43. Rust conversions traits were added where
 //! convenient.
+//!
+//! # Security Note
+//! 
+//! This is a low-level crate that directly maps hardware structures. Users should
+//! typically interact with these through higher-level abstractions that provide
+//! proper validation and security checks.
 //!
 //! [isdm]: https://www-ssl.intel.com/content/www/us/en/processors/architectures-software-developer-manuals.html
 #![no_std]
@@ -45,6 +64,11 @@ mod array_64 {
 
     const LEN: usize = 64;
 
+    /// Serializes a 64-byte array for serde compatibility.
+    /// 
+    /// SGX structures often contain 64-byte arrays (e.g., for hashes or keys).
+    /// This custom serializer ensures they are properly handled as sequences
+    /// rather than as opaque byte blobs.
     pub fn serialize<S: Serializer>(array: &[u8; LEN], serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_tuple(LEN)?;
         for elem in &array[..] {
@@ -76,6 +100,8 @@ mod array_64 {
 
 // These helper functions implement defaults for structs' reserved fields,
 // which is necessary for serde support.
+/// Default value for 28-byte reserved field in Report structure.
+/// Returns zero-filled array as per SGX specification.
 #[cfg(feature = "serde")]
 fn report_reserved1() -> [u8; 28] {
     [0u8; 28]
@@ -160,9 +186,25 @@ macro_rules! struct_def {
         impl $name {
             /// If `src` has the correct length for this type, returns `Some<T>`
             /// copied from `src`, else returns `None`.
+            ///
+            /// # Parameters
+            /// 
+            /// - `src`: Byte slice to copy from
+            ///
+            /// # Returns
+            /// 
+            /// - `Some(Self)` if `src.len() == Self::UNPADDED_SIZE`
+            /// - `None` if the length doesn't match
+            ///
+            /// # Safety
+            /// 
+            /// This function performs a direct memory copy. The source data must be
+            /// properly aligned for the target type, or undefined behavior may occur.
+            /// The function zeroes memory first to ensure all padding bytes are initialized.
             pub fn try_copy_from(src: &[u8]) -> Option<Self> {
                 if src.len() == Self::UNPADDED_SIZE {
                     unsafe {
+                        // Zero-initialize to ensure padding bytes are defined
                         let mut ret : Self = ::core::mem::zeroed();
                         ::core::ptr::copy_nonoverlapping(src.as_ptr(),
                                                          &mut ret as *mut _ as *mut _,

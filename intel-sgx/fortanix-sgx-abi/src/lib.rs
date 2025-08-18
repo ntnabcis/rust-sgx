@@ -178,12 +178,23 @@ pub mod entry {
 /// If `len` is `0`, the enclave should ignore `data`. It should not call
 /// `free`.
 ///
+/// # Security Considerations
+/// 
+/// The enclave must validate that the entire buffer range [data, data+len)
+/// lies outside the enclave's protected memory region before accessing it.
+/// Failing to do so could allow userspace to trick the enclave into
+/// overwriting its own memory.
+///
 /// [`free`]: ./struct.Usercalls.html#method.launch_thread
 #[repr(C)]
 #[derive(Copy, Clone)]
 #[cfg_attr(feature = "rustc-dep-of-std", unstable(feature = "sgx_platform", issue = "56975"))]
 pub struct ByteBuffer {
+    /// Pointer to the buffer data in user memory.
+    /// Must be validated to be outside enclave memory before use.
     pub data: *const u8,
+    /// Length of the buffer in bytes.
+    /// If 0, data pointer should be ignored.
     pub len: usize
 }
 
@@ -194,6 +205,13 @@ unsafe impl Send for ByteBuffer {}
 ///
 /// Only non-zero positive values are valid errors. The variants are designed
 /// to map to [std::io::ErrorKind]. See the source for the value mapping.
+///
+/// # Error Code Ranges
+/// 
+/// - `0x01` - `0x3fff_fffe`: System-defined error codes
+/// - `0x3fff_ffff`: Reserved for `Other` error type
+/// - `0x4000_0000` - `0x7fff_ffff`: User-defined error codes
+/// - Negative values and 0 are invalid as error codes
 ///
 /// [std::io::ErrorKind]: https://doc.rust-lang.org/std/io/enum.ErrorKind.html
 #[repr(i32)]
@@ -310,6 +328,22 @@ impl Usercalls {
     /// If `len` is `0`, this call should block until the stream is ready for
     /// reading. If `len` is `0` or end of stream is reached, `0` may be
     /// returned.
+    ///
+    /// # Parameters
+    /// 
+    /// - `fd`: File descriptor to read from
+    /// - `buf`: Pointer to user memory buffer (must be validated)
+    /// - `len`: Maximum number of bytes to read
+    ///
+    /// # Returns
+    /// 
+    /// - `Result`: Success or error code
+    /// - `usize`: Number of bytes actually read (0 indicates EOF or len was 0)
+    ///
+    /// # Security
+    /// 
+    /// The enclave must verify `buf` points outside enclave memory and that
+    /// the returned length does not exceed `len` to prevent buffer overflows.
     ///
     /// The enclave may mix calls to [`read`](#method.read) and
     /// [`read_alloc`](#method.read_alloc).
@@ -441,10 +475,20 @@ impl Usercalls {
     pub fn connect_stream(addr: *const u8, len: usize, local_addr: *mut ByteBuffer, peer_addr: *mut ByteBuffer) -> (Result, Fd) { unimplemented!() }
 }
 
-/// The absolute address of a TCS in the current enclave.
+/// The absolute address of a Thread Control Structure (TCS) in the current enclave.
+///
+/// A TCS represents an execution context within the enclave. Each thread entering
+/// the enclave requires its own TCS. The TCS maintains register state and stack
+/// information across enclave exits and re-entries.
 ///
 /// To ensure a TCS struct will never be located at address 0, a TCS struct should not be located
 /// at the beginning of an enclave.
+///
+/// # Memory Layout
+/// 
+/// The TCS must be properly aligned and located within the enclave's address space.
+/// It cannot be modified once the enclave is initialized.
+///
 // FIXME: `u8` should be some `extern type` instead.
 #[cfg_attr(feature = "rustc-dep-of-std", unstable(feature = "sgx_platform", issue = "56975"))]
 pub type Tcs = NonNull<u8>;
@@ -567,13 +611,27 @@ impl Usercalls {
     pub fn send(event_set: u64, tcs: Option<Tcs>) -> Result { unimplemented!() }
 }
 
+/// Information about the system's timestamp counter for insecure time tracking.
+///
+/// This structure provides metadata about the CPU's timestamp counter (TSC)
+/// which can be used for high-resolution timing within the enclave.
+///
+/// # Security Warning
+/// 
+/// Time obtained through this mechanism is INSECURE and must not be used for:
+/// - Security-critical decisions
+/// - Cryptographic nonce generation  
+/// - Certificate or token expiration checks
+/// - Replay attack prevention
+/// 
+/// The TSC can be manipulated by an adversary controlling the platform.
 #[repr(C)]
 #[cfg_attr(feature = "rustc-dep-of-std", unstable(feature = "sgx_platform", issue = "56975"))]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct InsecureTimeInfo {
-    /// The version of this struct (currently always 0
+    /// The version of this struct (currently always 0)
     pub version: u64,
-    /// The frequency the timestamp counter ticks at
+    /// The frequency the timestamp counter ticks at in Hz
     pub frequency: u64,
 }
 
