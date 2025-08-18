@@ -29,9 +29,21 @@ use crate::tcs::DebugBuffer;
 use crate::usercalls::UsercallExtension;
 use crate::{Command, Library};
 
+/// Represents the source of an enclave binary.
+///
+/// An enclave can be loaded from:
+/// - A file path (lazy-loaded when needed)
+/// - An already opened file handle
+/// - Raw bytes in memory
+///
+/// This abstraction allows the loader to work with different input sources
+/// while providing a uniform Read interface.
 enum EnclaveSource<'a> {
+    /// Path to enclave file - will be opened on first read
     Path(&'a Path),
+    /// Already opened file handle
     File(File),
+    /// In-memory enclave data
     Data(&'a [u8]),
 }
 
@@ -60,30 +72,64 @@ impl<'a> Read for EnclaveSource<'a> {
     }
 }
 
+/// Builder for configuring and loading SGX enclaves.
+///
+/// This builder provides a fluent API for setting up an enclave with various
+/// configuration options including signatures, attributes, and runtime behavior.
+///
+/// # Example
+/// ```ignore
+/// let enclave = EnclaveBuilder::new(path)
+///     .dummy_signature()
+///     .forward_panics(true)
+///     .build()?;
+/// ```
 pub struct EnclaveBuilder<'a> {
+    /// Source of the enclave binary (SGXS file)
     enclave: EnclaveSource<'a>,
+    /// Enclave signature for launch control
     signature: Option<Sigstruct>,
+    /// Security attributes for the enclave (e.g., DEBUG mode)
     attributes: Option<Attributes>,
+    /// Miscellaneous select bits for enclave configuration
     miscselect: Option<Miscselect>,
+    /// Custom usercall handler extensions
     usercall_ext: Option<Box<dyn UsercallExtension>>,
+    /// Function to perform custom signing of the enclave
     load_and_sign: Option<Box<dyn FnOnce(Signer) -> Result<Sigstruct, anyhow::Error>>>,
+    /// Function to compute custom enclave hash
     hash_enclave: Option<Box<dyn FnOnce(&mut EnclaveSource<'_>) -> Result<EnclaveHash, anyhow::Error>>>,
+    /// Whether to forward enclave panics to the host
     forward_panics: bool,
+    /// Whether to force time usercalls (legacy behavior)
     force_time_usercalls: bool,
+    /// Command-line arguments to pass to the enclave
     cmd_args: Option<Vec<Vec<u8>>>,
+    /// Number of worker threads for async operations
     num_worker_threads: Option<usize>,
 }
 
+/// Represents different types of enclave panic conditions.
+///
+/// When an enclave panics, it may provide debug information through a debug buffer.
+/// This enum captures the different formats that debug information might take.
+///
+/// # Debug Buffer Format
+/// 
+/// The debug buffer is a fixed-size region used for panic messages:
+/// - If the first byte is 0, no debug info was written
+/// - If non-zero, it should contain a null-terminated UTF-8 string
+/// - If not valid UTF-8, the raw bytes are preserved
 #[derive(Debug, ThisError)]
 pub enum EnclavePanic {
-    /// The first byte of the debug buffer was 0
+    /// The first byte of the debug buffer was 0 - no debug info available
     #[error("Enclave panicked.")]
     NoDebugBuf,
     /// The debug buffer could be interpreted as a zero-terminated UTF-8 string
     #[error("Enclave panicked: {}", _0)]
     DebugStr(String),
     /// The first byte of the debug buffer was not 0, but it was also not a
-    /// zero-terminated UTF-8 string
+    /// zero-terminated UTF-8 string - contains raw debug bytes
     #[error("Enclave panicked: {:?}", _0)]
     DebugBuf(Vec<u8>),
 }
@@ -101,10 +147,26 @@ impl From<DebugBuffer> for EnclavePanic {
     }
 }
 
+/// Type-erased Thread Control Structure (TCS) wrapper.
+///
+/// This structure provides a type-erased interface to different TCS implementations
+/// while maintaining ownership of the underlying TCS resource.
+///
+/// # Type Erasure
+/// 
+/// Different loaders may provide different TCS types. This wrapper allows
+/// the enclave runner to work with any TCS implementation uniformly.
+///
+/// # Safety
+/// 
+/// The cached address pointer must remain valid for the lifetime of the TCS.
+/// The underlying TCS resource is kept alive through the boxed trait object.
 // Erased here refers to Type Erasure
 #[derive(Debug)]
 pub(crate) struct ErasedTcs {
+    /// Cached address of the TCS for performance
     address: *mut c_void,
+    /// The actual TCS resource - kept for ownership even if not directly used
     // This represents a resource so we need to maintain ownership even if not
     // used
     #[allow(dead_code)]
@@ -163,7 +225,18 @@ impl<'a> EnclaveBuilder<'a> {
         ret
     }
 
+    /// Generates a dummy signature for debug enclaves.
+    ///
+    /// This creates a signature with DEBUG flag set, allowing the enclave
+    /// to be loaded without Intel's launch approval. Used for development
+    /// and testing purposes.
+    ///
+    /// # Security Warning
+    /// 
+    /// Debug enclaves have no security guarantees and should never be used
+    /// in production. They can be debugged and their memory examined.
     fn generate_dummy_signature(&mut self) -> Result<Sigstruct, anyhow::Error> {
+        /// Read the extended control register 0 to get CPU feature flags
         fn xgetbv0() -> u64 {
             unsafe { arch::x86_64::_xgetbv(0) }
         }

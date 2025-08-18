@@ -69,9 +69,28 @@ use self::callback::*;
 use self::provider_core::ProviderCore;
 use self::queues::*;
 
+/// Handle for cancelling an in-flight asynchronous usercall.
+///
+/// When a usercall is submitted asynchronously, a `CancelHandle` is returned
+/// that can be used to request cancellation. Note that cancellation is not
+/// guaranteed - the usercall may have already completed by the time the
+/// cancellation is processed.
+///
+/// # Example
+/// ```ignore
+/// let handle = provider.connect_stream(addr, callback);
+/// // Later, if we want to cancel:
+/// handle.cancel();
+/// ```
 pub struct CancelHandle(Identified<Cancel>);
 
 impl CancelHandle {
+    /// Sends a cancellation request for the associated usercall.
+    ///
+    /// # Panics
+    /// 
+    /// Panics if the cancellation queue is disconnected, which should
+    /// never happen in normal operation.
     pub fn cancel(self) {
         PROVIDERS
             .cancel_sender()
@@ -85,15 +104,32 @@ impl CancelHandle {
 }
 
 /// This type provides a mechanism for submitting usercalls asynchronously.
+/// 
 /// Usercalls are sent to the enclave runner through a queue. The results are
 /// retrieved when `CallbackHandler::poll` is called. Users are notified of the
 /// results through callback functions.
 ///
+/// # Architecture
+/// 
+/// The provider works with a companion `CallbackHandler` that must be polled
+/// to make progress. The provider sends usercalls through MPSC queues to
+/// userspace, and the handler receives results and executes callbacks.
+///
+/// # Performance Considerations
+/// 
+/// - Usercalls are batched for efficiency
+/// - Callbacks are executed synchronously during poll()
+/// - The system uses lock-free queues where possible
+///
+/// # Important Notes
+/// 
 /// Users of this type should take care not to block execution in callbacks.
 /// Certain usercalls can be cancelled through a handle, but note that it is
 /// still possible to receive successful results for cancelled usercalls.
 pub struct AsyncUsercallProvider {
+    /// Core provider implementation handling ID assignment and queue management
     core: ProviderCore,
+    /// Channel for registering callbacks associated with usercalls
     callback_tx: mpmc::Sender<(u64, Callback)>,
 }
 
@@ -130,9 +166,20 @@ impl AsyncUsercallProvider {
     }
 }
 
+/// Mechanism for waking up a blocked `CallbackHandler::poll()` operation.
+///
+/// This allows external threads to interrupt a blocking poll, useful for
+/// shutdown scenarios or when new work arrives that needs immediate attention.
+///
+/// # Thread Safety
+/// 
+/// The waker is `Clone` and can be shared across threads. Multiple wakes
+/// are coalesced - only one wake signal is needed to interrupt a poll.
 #[derive(Clone)]
 pub struct CallbackHandlerWaker {
+    /// Receiver side of the wake channel
     rx: mpmc::Receiver<()>,
+    /// Sender side of the wake channel
     tx: mpmc::Sender<()>,
 }
 
@@ -155,11 +202,33 @@ impl CallbackHandlerWaker {
     }
 }
 
+/// Handles the execution of callbacks for completed asynchronous usercalls.
+///
+/// This handler must be polled regularly to make progress on async operations.
+/// It receives completed usercalls from userspace and executes their associated
+/// callbacks.
+///
+/// # Usage Pattern
+/// 
+/// ```ignore
+/// let (provider, handler) = AsyncUsercallProvider::new();
+/// // Submit async operations through provider...
+/// loop {
+///     let n = handler.poll(Some(Duration::from_millis(100)));
+///     if n > 0 {
+///         // Callbacks were executed
+///     }
+/// }
+/// ```
 pub struct CallbackHandler {
+    /// Channel receiving completed usercall results from userspace
     return_rx: mpmc::Receiver<Identified<Return>>,
+    /// Map of pending callbacks indexed by usercall ID
     callbacks: Mutex<HashMap<u64, Callback>>,
+    /// Channel for receiving new callbacks from providers
     // This is used so that threads sending usercalls don't have to take the lock.
     callback_rx: mpmc::Receiver<(u64, Callback)>,
+    /// Waker for interrupting blocked poll operations
     waker: CallbackHandlerWaker,
 }
 
@@ -194,10 +263,29 @@ impl CallbackHandler {
     }
 
     /// Poll for returned usercalls and execute their respective callback
-    /// functions. If `timeout` is `None`, it will block execution until at
-    /// least one return is received, otherwise it will block until there is a
-    /// return or timeout is elapsed. Returns the number of executed callbacks.
-    /// This can be interrupted using `CallbackHandlerWaker::wake()`.
+    /// functions.
+    ///
+    /// # Parameters
+    /// 
+    /// - `timeout`: Maximum time to wait for results
+    ///   - `None`: Block indefinitely until a result arrives
+    ///   - `Some(duration)`: Block for at most the specified duration
+    ///
+    /// # Returns
+    /// 
+    /// The number of callbacks that were executed during this poll.
+    ///
+    /// # Behavior
+    /// 
+    /// 1. Receives completed usercalls from userspace
+    /// 2. Matches them with registered callbacks
+    /// 3. Executes callbacks synchronously
+    /// 4. Returns count of executed callbacks
+    ///
+    /// # Interruption
+    /// 
+    /// This can be interrupted using `CallbackHandlerWaker::wake()`, which
+    /// will cause poll to return immediately with the callbacks executed so far.
     pub fn poll(&self, timeout: Option<Duration>) -> usize {
         // 1. wait for returns
         let mut returns = [Identified::default(); Self::RECV_BATCH_SIZE];
